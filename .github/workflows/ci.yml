@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff (version pinned in requirements.txt)
+        run: pip install "$(grep '^ruff==' requirements.txt)"
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: transfers
+          POSTGRES_USER: transfers
+          POSTGRES_PASSWORD: transfers
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U transfers -d transfers"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DJANGO_SECRET_KEY: ci-only-not-secret
+      POSTGRES_DB: transfers
+      POSTGRES_USER: transfers
+      POSTGRES_PASSWORD: transfers
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Models and migrations are in sync
+        run: python manage.py makemigrations --check --dry-run
+      - name: sql/schema.sql matches the migrations
+        run: |
+          {
+            python manage.py sqlmigrate transfers 0001
+            python manage.py sqlmigrate transfers 0002
+          } > /tmp/schema.sql
+          diff -u sql/schema.sql /tmp/schema.sql
+      - run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: docker compose up --build -d
+      - name: Wait for /health
+        run: |
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: Create a transfer
+        run: |
+          read -r customer_id recipient_id < <(docker compose exec -T db \
+            psql -U transfers -d transfers -At -F ' ' \
+            -c "SELECT customer_id, id FROM recipients ORDER BY id LIMIT 1")
+          body=$(curl -fsS -X POST http://localhost:8000/transfers \
+            -H "Content-Type: application/json" \
+            -d "{\"customerId\": $customer_id, \"recipientId\": $recipient_id, \"amount\": \"101.50\"}")
+          echo "$body"
+          echo "$body" | jq -e '.fee == "3.05" and .total == "104.55" and .status == "PENDING"'
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
