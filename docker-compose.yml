@@ -1,3 +1,15 @@
+# Local development stack. The fallback values below are for local use only;
+# put real values in a .env file (see .env.example) for anything else.
+x-app-env: &app-env
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-local-dev-only-not-secret}
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-false}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+  POSTGRES_DB: ${POSTGRES_DB:-transfers}
+  POSTGRES_USER: ${POSTGRES_USER:-transfers}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-transfers}
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+
 services:
   db:
     image: postgres:16-alpine
@@ -14,6 +26,24 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # One-shot job: apply migrations, then load demo data if the database is empty.
+  migrate:
+    build: .
+    command: sh -c "python manage.py migrate --noinput && python manage.py seed"
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: .
+    environment: *app-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
