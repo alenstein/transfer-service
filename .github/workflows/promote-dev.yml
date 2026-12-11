@@ -1,0 +1,42 @@
+name: Promote dev to main
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: promote-dev-to-main
+  cancel-in-progress: false
+
+jobs:
+  open-pull-request:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open pull request from dev to main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          open_pr=$(gh pr list --repo "$REPO" --base main --head dev --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$open_pr" ]; then
+            echo "Pull request #$open_pr is already open and now includes the latest commits."
+            exit 0
+          fi
+
+          ahead=$(gh api "repos/$REPO/compare/main...dev" --jq '.ahead_by')
+          if [ "$ahead" -eq 0 ]; then
+            echo "dev has no commits ahead of main."
+            exit 0
+          fi
+
+          gh pr create --repo "$REPO" --base main --head dev \
+            --title "Promote dev to main" \
+            --body "Automated pull request with the latest changes from \`dev\` ($ahead commit(s) ahead of \`main\`)."
